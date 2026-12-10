@@ -1,0 +1,128 @@
+name: Fork Windows Build
+
+on:
+  push:
+    branches:
+      - fork-build
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Publish artifacts as a GitHub pre-release'
+        type: boolean
+        default: true
+      version:
+        description: 'Optional semantic version (defaults to 0.1.<run_number>)'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-2025
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'Frontend/package-lock.json'
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          $ver = "${{ inputs.version }}"
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            $ver = "0.1.${{ github.run_number }}"
+          }
+          $shortSha = git rev-parse --short HEAD
+          $tag = "fork-build-$ver-$shortSha"
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "short_sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Version: $ver, Tag: $tag"
+
+      - name: Build frontend
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location Frontend
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
+          Pop-Location
+
+          $dest = "./Resources/wwwroot"
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          Remove-Item -Path "$dest\*" -Recurse -Force -ErrorAction SilentlyContinue
+          Copy-Item -Path "./Frontend/dist/*" -Destination $dest -Recurse -Force
+
+      - name: Publish Segra (win-x64 self-contained, local build)
+        shell: pwsh
+        env:
+          # Setting GITHUB_ACTIONS=false triggers Segra.csproj's LOCAL_BUILD constant
+          # so this fork build never auto-updates over itself with upstream releases.
+          GITHUB_ACTIONS: 'false'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet publish Segra.csproj -c Release -f net10.0-windows10.0.19041.0 --self-contained -r win-x64 -o publish -p:Version=${{ steps.meta.outputs.version }}
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
+
+      - name: Package portable ZIP and Velopack Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path ./output -Force | Out-Null
+
+          Compress-Archive -Path ./publish/* -DestinationPath ./output/Segra-win-x64-portable.zip -Force
+
+          dotnet tool install -g vpk --version 1.2.161
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          vpk pack -u Segra -v ${{ steps.meta.outputs.version }} -p ./publish -e Segra.exe -o ./output --packTitle "Segra" --noPortable -i ./Resources/icon.ico -s ./Resources/splash.png --splashProgressColor "#fecb00" --framework webview2,vcredist143-x64
+          if ($LASTEXITCODE -ne 0) { throw "vpk pack failed" }
+
+          Get-ChildItem ./output | Select-Object Name, Length
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Segra-win-x64-${{ steps.meta.outputs.version }}
+          path: |
+            output/Segra-win-x64-portable.zip
+            output/Segra-win-Setup.exe
+          retention-days: 30
+
+      - name: Publish GitHub pre-release
+        if: github.event_name == 'push' || inputs.create_release == true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $sha = "${{ steps.meta.outputs.short_sha }}"
+          $notes = @(
+            "Fork build ($sha) including Overwatch CJK OCR & Chinese UI notice support."
+            ""
+            '- `Segra-win-x64-portable.zip`: unzip and run `Segra.exe` directly (self-contained, auto-update disabled).'
+            '- `Segra-win-Setup.exe`: Velopack installer (unsigned; click More info -> Run anyway on SmartScreen).'
+          ) -join "`n"
+          gh release create $tag ./output/Segra-win-x64-portable.zip ./output/Segra-win-Setup.exe `
+            --title "Fork Build $ver ($sha)" `
+            --notes $notes `
+            --prerelease
