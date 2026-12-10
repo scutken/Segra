@@ -157,13 +157,19 @@ namespace Segra.Backend.Games
         /// </summary>
         protected virtual bool ShouldPoll() => true;
 
+        protected readonly record struct OcrToken(string Text, double X, double Y, double Width, double Height)
+        {
+            public double Right => X + Width;
+        }
+
         /// <summary>
         /// Captures a region of the game and runs OCR on it, rotated clockwise by the given degrees.
         /// Local contrast keeps only what is brighter than its surroundings, for light text over bright scenery,
         /// and drops long horizontal lines like the outlines of boxed labels.
+        /// Min channel isolates white text over colored backgrounds like the Overwatch kill feed.
         /// Returns null when no frame is available.
         /// </summary>
-        protected async Task<OcrResult?> Recognize(GameCapture source, CropRegion crop, int threshold, float rotation = 0, bool localContrast = false)
+        protected async Task<OcrResult?> Recognize(GameCapture source, CropRegion crop, int threshold, float rotation = 0, bool localContrast = false, bool minChannel = false)
         {
             var srcW = source.Width;
             var srcH = source.Height;
@@ -187,7 +193,9 @@ namespace Segra.Backend.Games
             for (int i = 0; i < grays.Length; i++)
             {
                 byte b = pixels[i * 4], g = pixels[i * 4 + 1], r = pixels[i * 4 + 2];
-                grays[i] = _config.MaxChannel ? Math.Max(r, Math.Max(g, b)) : (byte)((r * 77 + g * 150 + b * 29) >> 8);
+                grays[i] = minChannel
+                    ? Math.Min(r, Math.Min(g, b))
+                    : _config.MaxChannel ? Math.Max(r, Math.Max(g, b)) : (byte)((r * 77 + g * 150 + b * 29) >> 8);
             }
 
             // At 1080p: 6 px radius (about half a letter) and lines from 25 px
@@ -376,6 +384,88 @@ namespace Segra.Backend.Games
             return softwareBitmap;
         }
 
+        protected static bool ContainsCjk(string text)
+        {
+            foreach (char c in text)
+            {
+                if (IsCjk(c))
+                    return true;
+            }
+            return false;
+        }
+
+        protected static bool IsCjk(char c) =>
+            c is (>= '\u4E00' and <= '\u9FFF')
+              or (>= '\u3400' and <= '\u4DBF')
+              or (>= '\u3040' and <= '\u30FF')
+              or (>= '\uAC00' and <= '\uD7AF');
+
+        /// <summary>
+        /// Merges adjacent OCR words within a single line when Windows CJK OCR splits characters
+        /// (or mixed Latin/CJK glyphs) into separate single-character words with tiny horizontal gaps.
+        /// </summary>
+        protected static List<OcrToken> MergeLineTokens(OcrLine line)
+        {
+            var tokens = new List<OcrToken>();
+            var words = line.Words.OrderBy(w => w.BoundingRect.X).ToList();
+            if (words.Count == 0)
+                return tokens;
+
+            var text = words[0].Text;
+            double left = words[0].BoundingRect.X;
+            double top = words[0].BoundingRect.Y;
+            double right = left + words[0].BoundingRect.Width;
+            double bottom = top + words[0].BoundingRect.Height;
+
+            for (int i = 1; i < words.Count; i++)
+            {
+                var w = words[i];
+                double wLeft = w.BoundingRect.X;
+                double wRight = wLeft + w.BoundingRect.Width;
+                double wTop = w.BoundingRect.Y;
+                double wBottom = wTop + w.BoundingRect.Height;
+                double refHeight = Math.Max(bottom - top, w.BoundingRect.Height);
+                double gap = wLeft - right;
+
+                // Windows CJK OCR inserts tiny spaces between adjacent Hanzi or misread mixed glyphs;
+                // keep genuinely separate columns (e.g. rank badge, damage numbers, opponent name) split.
+                bool cjkBoundary = ContainsCjk(text) || ContainsCjk(w.Text);
+                bool shouldMerge = gap <= refHeight * (cjkBoundary ? 0.45 : 0.25);
+
+                if (shouldMerge)
+                {
+                    text += w.Text;
+                    right = Math.Max(right, wRight);
+                    top = Math.Min(top, wTop);
+                    bottom = Math.Max(bottom, wBottom);
+                }
+                else
+                {
+                    tokens.Add(new OcrToken(text, left, top, right - left, bottom - top));
+                    text = w.Text;
+                    left = wLeft;
+                    top = wTop;
+                    right = wRight;
+                    bottom = wBottom;
+                }
+            }
+
+            tokens.Add(new OcrToken(text, left, top, right - left, bottom - top));
+            return tokens;
+        }
+
+        protected static List<OcrToken> MergeLineTokens(OcrResult? result)
+        {
+            var tokens = new List<OcrToken>();
+            if (result == null)
+                return tokens;
+
+            foreach (var line in result.Lines)
+                tokens.AddRange(MergeLineTokens(line));
+
+            return tokens;
+        }
+
         /// <summary>
         /// Checks if the OCR text contains a fuzzy match for the keyword.
         /// Splits OCR text into sliding windows of the keyword's word count and
@@ -386,6 +476,17 @@ namespace Segra.Backend.Games
             // Exact match first (fast path)
             if (text.Contains(keyword, StringComparison.OrdinalIgnoreCase))
                 return true;
+
+            // Windows CJK OCR inserts spaces between characters (e.g. "消 灭 了"), so match spaceless for CJK keywords
+            if (ContainsCjk(keyword))
+            {
+                var compactText = text.Replace(" ", "");
+                var compactKeyword = keyword.Replace(" ", "");
+                if (compactText.Contains(compactKeyword, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (compactKeyword.Length <= 2)
+                    return false;
+            }
 
             // Short keywords (<=5 chars): exact match only to avoid false positives
             if (keyword.Length <= 5)

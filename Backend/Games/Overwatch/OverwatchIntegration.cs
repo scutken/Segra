@@ -39,7 +39,7 @@ namespace Segra.Backend.Games.Overwatch
         // The ultimate meter sits where a fifth notice would.
         private const int SlotTop = 760, SlotHeight = 36, Slots = 4;
         // Red boxes wider than a name can be a destroyed deployable, grey boxes narrower than a death with a killer can be a perk
-        private const int NameBoxMax = 260, DeathBoxMin = 260, DeathBoxMax = 600, SmallBoxMin = 150;
+        private const int NameBoxMax = 210, DeathBoxMin = 260, DeathBoxMax = 600, SmallBoxMin = 110;
         // Skull, assist face or warning sign at the left of a box
         private const int IconWidth = 40;
         // Top bar while dead: the dark bar and the light line below it, which can sit a few pixels higher
@@ -60,8 +60,15 @@ namespace Segra.Backend.Games.Overwatch
         private static readonly TimeSpan DeathPollGap = TimeSpan.FromSeconds(5);
         private static readonly TimeSpan DeathGap = TimeSpan.FromSeconds(8);
         private static readonly TimeSpan SmallBoxReuse = TimeSpan.FromSeconds(3);
-        // Kill feed rows stay up for about 7.5 s
-        private static readonly TimeSpan FeedRowLifetime = TimeSpan.FromSeconds(8);
+        // Kill feed rows stay up for about 6.5-7 s
+        private static readonly TimeSpan FeedRowLifetime = TimeSpan.FromSeconds(7);
+
+        // Deployable destruction notices in English and Chinese ("ELIMINATED X'S TURRET", "消灭了X的花瓣平台")
+        private static readonly string[] DeployableKeywords = ["ELIMINATED", "消灭了", "消滅了", "摧毁了", "摧毀了"];
+        // Short grey death notices in English and Chinese ("YOU HAVE DIED", "你被X消灭了", "你已阵亡")
+        private static readonly string[] DeathKeywords = ["DIED", "ELIMINATED", "你被", "消灭了", "消滅了", "阵亡", "陣亡"];
+        // Prompts that can appear in the bottom-left name slot (e.g. "LALT SELECT PERK", "左ALT 选择威能")
+        private static readonly string[] NamePromptFragments = ["SELECT", "PERK", "LALT", "选择", "選擇", "威能", "英雄", "按住"];
 
         private readonly NoticeTracker _kills = new();
         // Reads of the player's name, misreads and replays of a teammate's view are outvoted
@@ -139,12 +146,12 @@ namespace Segra.Backend.Games.Overwatch
                 _slotOffsets.Add(box.Offset);
                 if (_slotOffsets.Count > 5)
                     _slotOffsets.RemoveAt(0);
-                if (box.Width > NameBoxMax && await ContainsAsync(source, scale, box, "ELIMINATED").ConfigureAwait(false))
+                if (box.Width > NameBoxMax && await ContainsAnyAsync(source, scale, box, DeployableKeywords).ConfigureAwait(false))
                     continue;
 
                 // Without a readable name every elimination stays a kill
-                var player = await ReadPlayerAsync(source, scale).ConfigureAwait(false);
-                var type = player == null || await IsFinalBlowAsync(source, scale, player, now).ConfigureAwait(false) ? BookmarkType.Kill : BookmarkType.Assist;
+                var players = await ReadPlayersAsync(source, scale).ConfigureAwait(false);
+                var type = players.Count == 0 || await IsFinalBlowAsync(source, scale, players, now).ConfigureAwait(false) ? BookmarkType.Kill : BookmarkType.Assist;
                 AddBookmark(type, entry.First);
                 Log.Information($"[Overwatch] Detected elimination notice -> {type}");
             }
@@ -159,7 +166,7 @@ namespace Segra.Backend.Games.Overwatch
             if (death.Width < DeathBoxMin)
             {
                 if (now - _smallBoxRead > SmallBoxReuse)
-                    _smallBoxIsDeath = await ContainsAsync(source, scale, death, "DIED").ConfigureAwait(false);
+                    _smallBoxIsDeath = await ContainsAnyAsync(source, scale, death, DeathKeywords).ConfigureAwait(false);
                 _smallBoxRead = now;
                 if (!_smallBoxIsDeath)
                     return;
@@ -380,39 +387,60 @@ namespace Segra.Backend.Games.Overwatch
             return (rgb[i] + rgb[i + 1] + rgb[i + 2]) / 3;
         }
 
-        private async Task<bool> ContainsAsync(GameCapture source, double scale, Box box, string word)
+        private async Task<bool> ContainsAnyAsync(GameCapture source, double scale, Box box, IReadOnlyList<string> words)
         {
             double x = source.Width / 2.0 - box.Width / 2.0 * scale, y = (box.Top - 4) * scale;
             var crop = new CropRegion(x / source.Width, y / source.Height, box.Width * scale / source.Width, 36 * scale / source.Height);
             var result = await Recognize(source, crop, 0).ConfigureAwait(false);
-            return result != null && FuzzyContains(result.Text, word);
+            return result != null && words.Any(word => FuzzyContains(result.Text, word));
         }
 
         // The player's rows in the kill feed beyond the final blows counted while those rows can still be up are new
-        // Reads the name under the health bar, the player's is the read most others agree with
-        private async Task<string?> ReadPlayerAsync(GameCapture source, double scale)
+        // Reads the name under the health bar and keeps consistent OCR aliases (e.g. CJK OCR reading Latin "ID" as "旧")
+        private async Task<List<string>> ReadPlayersAsync(GameCapture source, double scale)
         {
             var region = Region(source, scale, NameLeft, NameTop, NameWidth, NameHeight);
-            var name = PickName(await Recognize(source, region, BrightText).ConfigureAwait(false))
-                       ?? PickName(await Recognize(source, region, DimText).ConfigureAwait(false));
-            if (name != null)
+            foreach (int threshold in (int[])[BrightText, DimText])
             {
-                _names.Add(name);
-                if (_names.Count > 50)
-                    _names.RemoveAt(0);
+                var name = PickName(await Recognize(source, region, threshold).ConfigureAwait(false));
+                if (name != null)
+                {
+                    _names.Add(name);
+                    if (_names.Count > 60)
+                        _names.RemoveAt(0);
+                }
             }
-            // Reads a letter or two apart are the same name
-            return Enumerable.Reverse(_names).MaxBy(read => _names.Count(other => SameName(other, read)));
+
+            if (_names.Count == 0)
+                return [];
+
+            var ranked = _names
+                .GroupBy(n => n)
+                .Select(g => (Name: g.Key, Count: _names.Count(other => SameName(other, g.Key)), Exact: g.Count()))
+                .OrderByDescending(x => x.Count)
+                .ThenByDescending(x => x.Exact)
+                .ToList();
+
+            var aliases = new List<string> { ranked[0].Name };
+            int minSupport = _names.Count <= 4 ? 1 : Math.Max(2, _names.Count / 5);
+            foreach (var item in ranked.Skip(1))
+            {
+                if (aliases.Count >= 3)
+                    break;
+                if (item.Exact >= minSupport && !aliases.Any(a => SameName(a, item.Name)))
+                    aliases.Add(item.Name);
+            }
+            return aliases;
         }
 
-        private async Task<bool> IsFinalBlowAsync(GameCapture source, double scale, string player, DateTime now)
+        private async Task<bool> IsFinalBlowAsync(GameCapture source, double scale, IReadOnlyList<string> players, DateTime now)
         {
             _finalBlows.RemoveAll(time => now - time > FeedRowLifetime);
             var feedRegion = Region(source, scale, source.Width / scale - FeedWidth, FeedTop, FeedWidth, FeedHeight);
-            foreach (int threshold in (int[])[BrightText, DimText])
+            foreach (var (threshold, minChannel) in ((int, bool)[])[(BrightText, false), (DimText, false), (0, false), (160, true)])
             {
-                var feed = await Recognize(source, feedRegion, threshold).ConfigureAwait(false);
-                if (feed != null && CountAttackerRows(feed, player) > _finalBlows.Count)
+                var feed = await Recognize(source, feedRegion, threshold, minChannel: minChannel).ConfigureAwait(false);
+                if (feed != null && CountAttackerRows(feed, players) > _finalBlows.Count)
                 {
                     _finalBlows.Add(now);
                     return true;
@@ -424,25 +452,56 @@ namespace Segra.Backend.Games.Overwatch
         private static CropRegion Region(GameCapture source, double scale, double left, double top, double width, double height) =>
             new(left * scale / source.Width, top * scale / source.Height, width * scale / source.Width, height * scale / source.Height);
 
-        // The only word next to the rank number, prompts like "LALT SELECT PERK" take its place at times
+        private static string CleanToken(string text)
+        {
+            int start = 0, end = text.Length - 1;
+            while (start <= end && !char.IsLetterOrDigit(text[start]))
+                start++;
+            while (end >= start && !char.IsLetterOrDigit(text[end]))
+                end--;
+            return start <= end ? text.Substring(start, end - start + 1).ToUpperInvariant() : "";
+        }
+
+        // The only word next to the rank number, prompts like "LALT SELECT PERK" or "左ALT 选择威能" take its place at times
         private static string? PickName(OcrResult? result)
         {
-            var words = result?.Lines.SelectMany(line => line.Words).Select(word => word.Text.ToUpperInvariant())
-                .Where(text => text.Length >= 3 && text.Any(char.IsLetter) && text.All(char.IsLetterOrDigit)).ToList();
-            return words?.Count == 1 ? words[0] : null;
+            var words = MergeLineTokens(result)
+                .Select(token => CleanToken(token.Text))
+                .Where(text => text.Length > 0
+                               && !text.All(char.IsDigit)
+                               && !NamePromptFragments.Any(f => text.Contains(f, StringComparison.OrdinalIgnoreCase))
+                               && (ContainsCjk(text) ? text.Length >= 2 : text.Length >= 3)
+                               && text.Any(char.IsLetter)
+                               && text.All(char.IsLetterOrDigit))
+                .ToList();
+            return words.Count == 1 ? words[0] : null;
         }
 
         // Rows where the player's name ends well before the right edge, where the victim's name is
-        private static int CountAttackerRows(OcrResult feed, string player)
+        private static int CountAttackerRows(OcrResult feed, IReadOnlyList<string> players)
         {
             double attackerEnd = AttackerEnd * ReferenceHeight / 1080.0;
-            return feed.Lines.SelectMany(line => line.Words).Count(word =>
-                word.BoundingRect.X + word.BoundingRect.Width <= attackerEnd && SameName(word.Text, player));
+            return feed.Lines.Count(line =>
+                MergeLineTokens(line).Any(token => token.Right <= attackerEnd && players.Any(p => SameName(token.Text, p))));
         }
 
-        private static bool SameName(string text, string player) =>
-            text.Contains(player, StringComparison.OrdinalIgnoreCase) ||
-            LevenshteinDistance(text.ToUpperInvariant(), player) <= (player.Length >= 10 ? 2 : player.Length >= 5 ? 1 : 0);
+        private static bool SameName(string rawText, string player)
+        {
+            var text = CleanToken(rawText);
+            if (text.Length == 0)
+                return false;
+            if (text.Contains(player, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            int maxDist = ContainsCjk(player)
+                ? (player.Length >= 6 ? 2 : player.Length >= 4 ? 1 : 0)
+                : (player.Length >= 10 ? 2 : player.Length >= 4 ? 1 : 0);
+
+            if (maxDist == 0 || Math.Abs(text.Length - player.Length) > maxDist)
+                return false;
+
+            return LevenshteinDistance(text, player) <= maxDist;
+        }
 
         // Follows notices by their width while they stack and move down
         private class NoticeTracker
