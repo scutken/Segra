@@ -36,7 +36,7 @@ namespace Segra.Backend.Games.TheFinals
             TimeCompensation = TimeSpan.FromSeconds(0.5),
         };
 
-        protected override async Task OnPoll(GameCapture source)
+        protected override async Task OnPoll(CaptureSource source)
         {
             var now = DateTime.Now;
             var screenshot = source.TakeScreenshot(0, (uint)(source.Height * BarBandTop), 0, (uint)(source.Height * (1 - BarBandTop)));

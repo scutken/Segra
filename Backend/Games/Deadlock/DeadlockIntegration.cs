@@ -48,7 +48,7 @@ namespace Segra.Backend.Games.Deadlock
                 _deadUntil = until;
         }
 
-        protected override async Task OnPoll(GameCapture source)
+        protected override async Task OnPoll(CaptureSource source)
         {
             var result = await Recognize(source, BadgeRegion, 0).ConfigureAwait(false);
             if (result == null)

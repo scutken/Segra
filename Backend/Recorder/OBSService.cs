@@ -3173,6 +3173,92 @@ namespace Segra.Backend.Recorder
             }
         }
 
+        private static bool IsRecordedGameForeground()
+        {
+#if WINDOWS
+            return AppState.Instance.Recording?.Pid is int pid && WindowUtils.IsProcessForeground(pid);
+#else
+            return false;
+#endif
+        }
+
+        private static Source? GetOcrCaptureSourceLocked(out string sourceKind)
+        {
+            if (_isStoppingOrStopped)
+            {
+                sourceKind = string.Empty;
+                return null;
+            }
+
+            if (GameCaptureSource is { IsHooked: true, IsDisposed: false } game && game.Width > 0 && game.Height > 0)
+            {
+                sourceKind = "game capture";
+                return game;
+            }
+
+            if (_windowCaptureSource is { IsDisposed: false } window && _isWindowCaptureHooked && !_isWindowCaptureBlocked && window.Width > 0 && window.Height > 0)
+            {
+                sourceKind = "window capture";
+                return window;
+            }
+
+            if (_displaySource is { IsDisposed: false } display && display.Width > 0 && display.Height > 0 && IsRecordedGameForeground())
+            {
+                sourceKind = "display capture";
+                return display;
+            }
+
+            sourceKind = string.Empty;
+            return null;
+        }
+
+        public static bool TryGetOcrCaptureInfo(out uint width, out uint height, out string sourceKind)
+        {
+            lock (_colorSpaceCheckLock)
+            {
+                var source = GetOcrCaptureSourceLocked(out sourceKind);
+                if (source == null)
+                {
+                    width = 0;
+                    height = 0;
+                    return false;
+                }
+
+                width = source.Width;
+                height = source.Height;
+                return width > 0 && height > 0;
+            }
+        }
+
+        public static ScreenshotData? TakeOcrScreenshot(uint x, uint y, uint width, uint height)
+        {
+            lock (_colorSpaceCheckLock)
+            {
+                var source = GetOcrCaptureSourceLocked(out _);
+                if (source == null)
+                    return null;
+
+                uint srcW = source.Width;
+                uint srcH = source.Height;
+                if (srcW == 0 || srcH == 0 || x >= srcW || y >= srcH)
+                    return null;
+
+                if (width > 0 && x + width > srcW)
+                    width = srcW - x;
+                if (height > 0 && y + height > srcH)
+                    height = srcH - y;
+
+                try
+                {
+                    return source.TakeScreenshot(x, y, width, height);
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+        }
+
         /// <summary>
         /// Called by GameDetectionService's process watcher. Starts capturing a voice chat app
         /// that launches while a GameAndDiscord-mode recording is active.
@@ -3911,21 +3997,20 @@ namespace Segra.Backend.Recorder
                 }
             }
 
-            WindowCapture? source;
             lock (_colorSpaceCheckLock)
             {
-                source = _windowCaptureSource;
+                var source = _windowCaptureSource;
                 _windowCaptureSource = null;
-            }
-            if (source != null)
-            {
-                try
+                if (source != null)
                 {
-                    source.Dispose();
-                }
-                catch (Exception ex)
-                {
-                    Log.Warning($"Failed to dispose window capture source: {ex.Message}");
+                    try
+                    {
+                        source.Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning($"Failed to dispose window capture source: {ex.Message}");
+                    }
                 }
             }
 
@@ -4189,22 +4274,26 @@ namespace Segra.Backend.Recorder
                 _displayItem = null;
             }
 
-            if (_displaySource != null)
+            lock (_colorSpaceCheckLock)
             {
-#if !WINDOWS
-                // Covers a screen picked after the start stopped waiting for it
-                SavePortalRestoreToken(_displaySource);
-#endif
-                try
-                {
-                    Log.Information("Disposing display source");
-                    _displaySource.Dispose();
-                }
-                catch (Exception ex)
-                {
-                    Log.Warning($"Failed to dispose display source: {ex.Message}");
-                }
+                var source = _displaySource;
                 _displaySource = null;
+                if (source != null)
+                {
+#if !WINDOWS
+                    // Covers a screen picked after the start stopped waiting for it
+                    SavePortalRestoreToken(source);
+#endif
+                    try
+                    {
+                        Log.Information("Disposing display source");
+                        source.Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning($"Failed to dispose display source: {ex.Message}");
+                    }
+                }
             }
 
             _displayFollowsGame = false;

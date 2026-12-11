@@ -64,7 +64,7 @@ namespace Segra.Backend.Games.Battlefield6
             TimeCompensation = TimeSpan.FromSeconds(0.5),
         };
 
-        protected override async Task OnPoll(GameCapture source)
+        protected override async Task OnPoll(CaptureSource source)
         {
             var result = await Recognize(source, LabelRegion, 0, localContrast: true).ConfigureAwait(false);
             if (result == null)

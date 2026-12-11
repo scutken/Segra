@@ -102,28 +102,35 @@ namespace Segra.Backend.Games
 
         private async Task MonitorLoop(CancellationToken token)
         {
-            // Wait for game capture source to be available and hooked
+            // Wait for an active capture source (game capture, or window/display fallback)
+            string activeSourceKind = string.Empty;
             while (!token.IsCancellationRequested)
             {
-                var source = OBSService.GameCaptureSource;
-                if (source is { IsHooked: true })
+                if (OBSService.TryGetOcrCaptureInfo(out _, out _, out activeSourceKind))
                     break;
 
                 await Task.Delay(1000, token).ConfigureAwait(false);
             }
 
-            Log.Information($"[{_config.LogPrefix}] Game capture source hooked, starting OCR monitor");
+            Log.Information($"[{_config.LogPrefix}] Capture source ready ({activeSourceKind}), starting OCR monitor");
 
             while (!token.IsCancellationRequested)
             {
                 try
                 {
-                    var source = OBSService.GameCaptureSource;
-                    if (source is not { IsHooked: true })
+                    if (!OBSService.TryGetOcrCaptureInfo(out uint srcW, out uint srcH, out string sourceKind))
                     {
                         await Task.Delay(1000, token).ConfigureAwait(false);
                         continue;
                     }
+
+                    if (sourceKind != activeSourceKind)
+                    {
+                        activeSourceKind = sourceKind;
+                        Log.Information($"[{_config.LogPrefix}] OCR capture source switched to {activeSourceKind}");
+                    }
+
+                    var source = new CaptureSource(srcW, srcH);
 
                     if (ShouldPoll())
                     {
@@ -147,10 +154,16 @@ namespace Segra.Backend.Games
             }
         }
 
+        protected readonly record struct CaptureSource(uint Width, uint Height)
+        {
+            public ScreenshotData? TakeScreenshot(uint x, uint y, uint width, uint height) =>
+                OBSService.TakeOcrScreenshot(x, y, width, height);
+        }
+
         /// <summary>
         /// Runs after the main region on every poll, for integrations that read more of the screen.
         /// </summary>
-        protected virtual Task OnPoll(GameCapture source) => Task.CompletedTask;
+        protected virtual Task OnPoll(CaptureSource source) => Task.CompletedTask;
 
         /// <summary>
         /// Whether to read the screen on this poll, for integrations that know when the game is in a menu.
@@ -169,7 +182,7 @@ namespace Segra.Backend.Games
         /// Min channel isolates white text over colored backgrounds like the Overwatch kill feed.
         /// Returns null when no frame is available.
         /// </summary>
-        protected async Task<OcrResult?> Recognize(GameCapture source, CropRegion crop, int threshold, float rotation = 0, bool localContrast = false, bool minChannel = false)
+        protected async Task<OcrResult?> Recognize(CaptureSource source, CropRegion crop, int threshold, float rotation = 0, bool localContrast = false, bool minChannel = false)
         {
             var srcW = source.Width;
             var srcH = source.Height;

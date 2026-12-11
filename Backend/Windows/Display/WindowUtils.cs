@@ -23,6 +23,9 @@ namespace Segra.Backend.Windows.Display
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
         [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
@@ -81,6 +84,17 @@ namespace Segra.Backend.Windows.Display
 
             public int Width => Right - Left;
             public int Height => Bottom - Top;
+        }
+
+        /// <summary>
+        /// True when the foreground window belongs to the given process ID.
+        /// </summary>
+        public static bool IsProcessForeground(int pid)
+        {
+            IntPtr hwnd = GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) return false;
+            _ = GetWindowThreadProcessId(hwnd, out uint foregroundPid);
+            return foregroundPid == (uint)pid;
         }
 
         /// <summary>

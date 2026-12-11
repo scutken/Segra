@@ -105,7 +105,7 @@ namespace Segra.Backend.Games.Overwatch
             TimeCompensation = TimeSpan.FromSeconds(0.1),
         };
 
-        protected override async Task OnPoll(GameCapture source)
+        protected override async Task OnPoll(CaptureSource source)
         {
             var now = DateTime.Now;
             double scale = source.Height / 1080.0;
@@ -387,7 +387,7 @@ namespace Segra.Backend.Games.Overwatch
             return (rgb[i] + rgb[i + 1] + rgb[i + 2]) / 3;
         }
 
-        private async Task<bool> ContainsAnyAsync(GameCapture source, double scale, Box box, IReadOnlyList<string> words)
+        private async Task<bool> ContainsAnyAsync(CaptureSource source, double scale, Box box, IReadOnlyList<string> words)
         {
             double x = source.Width / 2.0 - box.Width / 2.0 * scale, y = (box.Top - 4) * scale;
             var crop = new CropRegion(x / source.Width, y / source.Height, box.Width * scale / source.Width, 36 * scale / source.Height);
@@ -397,7 +397,7 @@ namespace Segra.Backend.Games.Overwatch
 
         // The player's rows in the kill feed beyond the final blows counted while those rows can still be up are new
         // Reads the name under the health bar and keeps consistent OCR aliases (e.g. CJK OCR reading Latin "ID" as "旧")
-        private async Task<List<string>> ReadPlayersAsync(GameCapture source, double scale)
+        private async Task<List<string>> ReadPlayersAsync(CaptureSource source, double scale)
         {
             var region = Region(source, scale, NameLeft, NameTop, NameWidth, NameHeight);
             foreach (int threshold in (int[])[BrightText, DimText])
@@ -433,7 +433,7 @@ namespace Segra.Backend.Games.Overwatch
             return aliases;
         }
 
-        private async Task<bool> IsFinalBlowAsync(GameCapture source, double scale, IReadOnlyList<string> players, DateTime now)
+        private async Task<bool> IsFinalBlowAsync(CaptureSource source, double scale, IReadOnlyList<string> players, DateTime now)
         {
             _finalBlows.RemoveAll(time => now - time > FeedRowLifetime);
             var feedRegion = Region(source, scale, source.Width / scale - FeedWidth, FeedTop, FeedWidth, FeedHeight);
@@ -449,7 +449,7 @@ namespace Segra.Backend.Games.Overwatch
             return false;
         }
 
-        private static CropRegion Region(GameCapture source, double scale, double left, double top, double width, double height) =>
+        private static CropRegion Region(CaptureSource source, double scale, double left, double top, double width, double height) =>
             new(left * scale / source.Width, top * scale / source.Height, width * scale / source.Width, height * scale / source.Height);
 
         private static string CleanToken(string text)

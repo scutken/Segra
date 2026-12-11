@@ -113,7 +113,7 @@ namespace Segra.Backend.Games.Valorant
                 _panelSeen = DateTime.Now;
         }
 
-        protected override Task OnPoll(GameCapture source)
+        protected override Task OnPoll(CaptureSource source)
         {
             double scale = source.Height / 1080.0;
             uint left = (uint)Math.Max(source.Width - FeedWidth * scale, 0);
